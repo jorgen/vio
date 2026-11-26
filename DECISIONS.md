@@ -515,6 +515,27 @@ Every loop runs its own turns, so `pump()` only settles work early, before a fra
 Emscripten builds with pthreads have not been tried: a wake from another thread is proxied to the
 main runtime thread, so a loop there has to live on the main thread.
 
+**D70. A serial port is public API, in `vio/operation/serial_port.h`.** A machine controller on
+USB serial (a Teensy, for the bandy profiler) needs it on Windows and POSIX. It is the byte stream
+half of D61 without the child: `serial_port_open(loop, options)` takes the path, baud rate, data
+bits, parity, stop bits, hardware flow control and DTR, and returns
+`std::expected<serial_port_t, error_t>`. `serial_port_create_reader` gives one reader at a time,
+awaited like `process_reader_t`, and `serial_port_write` is queued and awaited like
+`process_write`, with the owning overload and the copy rule of D63. On Windows the port is opened
+overlapped and its reads and writes complete on the IOCP port (D62). The read timeouts are
+`MAXDWORD`, `MAXDWORD`, `MAXDWORD - 1`, which makes a read return as soon as one byte has arrived,
+and the zero-byte completion after the 49-day constant is read again. A path without a leading
+`\\` gets `\\.\` in front, so `COM10` and above open. On POSIX the device is opened non-blocking
+with `O_NOCTTY`, refused if it is not a terminal, made exclusive with `TIOCEXCL`, and set raw with
+`VMIN = 1`, so a read of zero bytes means the device went away and is reported as `errc::eof`, as
+is `EIO`. Only the standard `B` rates are accepted there; another rate is `errc::invalid_argument`
+rather than a silent fallback. DTR is asserted by default, since a Teensy or Arduino reports its
+USB serial as connected only while DTR is high. The op list and write queue are copies of the
+process ones under serial names; sharing them is a later refactor that touches D61's code. The
+POSIX path is tested through a pseudo terminal's slave, which termios treats as a serial device.
+The Windows I/O path is **untested** in the suite, because Windows has no virtual COM port without
+a third-party driver; only option checks and a missing port run there.
+
 ## Process
 
 **D27. CI runs on every branch push**, on ubuntu-24.04 (debug, ASan, TSan, UBSan, and a shared

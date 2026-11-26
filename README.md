@@ -52,9 +52,9 @@ REST service library), but stands alone as a general-purpose networking toolkit.
 - **Native event loops.** epoll or io_uring on Linux, kqueue on macOS, IOCP on
   Windows. On Linux, `VIO_BACKEND=epoll` or `VIO_BACKEND=io_uring` picks one at
   run time; epoll is the default.
-- **TCP, TLS, UDP, DNS, files, timers, a thread pool, event pipes, and child
-  processes on a pseudo terminal** — one uniform coroutine surface on every
-  platform.
+- **TCP, TLS, UDP, DNS, files, timers, a thread pool, event pipes, child
+  processes on a pseudo terminal, and serial ports** — one uniform coroutine
+  surface on every platform.
 - **TLS** via BoringSSL through a compile-time SSL-backend seam (LibreSSL and
   OpenSSL arms exist in the seam), with ALPN, SNI, OCSP stapling, and session
   resumption.
@@ -255,6 +255,28 @@ auto status = co_await vio::process_wait(process); // exit_code, and signal on P
 POSIX uses `posix_openpt` and `fork`/`execve`; Windows uses ConPTY (Windows 10
 1809 or newer) with overlapped pipes completing on the loop's IOCP port. Dropping
 the last handle hangs up the terminal and ends the child (`DECISIONS.md` D61-D67).
+
+### A serial port
+
+```cpp
+vio::serial_options_t options;
+options.path = "COM5";                           // or "/dev/ttyACM0"; "\\.\" is put in front on Windows
+options.baud_rate = 115200;                      // 8N1, no flow control and DTR high by default
+
+auto port = vio::serial_port_open(loop, options).value();
+auto reader = vio::serial_port_create_reader(port).value();
+co_await vio::serial_port_write(port, std::string("scan
+"));
+for (;;)
+{
+  auto chunk = co_await reader;                  // std::expected<unique_buf_t, error_t>
+  if (!chunk) break;                             // errc::eof when the device goes away
+  handle(chunk->span());
+}
+```
+
+Windows opens the port overlapped and completes reads and writes on the IOCP port;
+POSIX sets the terminal raw and watches it like a socket (`DECISIONS.md` D70).
 
 ### TLS
 

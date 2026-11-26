@@ -25,6 +25,8 @@ else()
         sys_win.cpp
         process_posix.cpp
         process_win.cpp
+        serial_posix.cpp
+        serial_win.cpp
         crypto.cpp
         crypto_aead.cpp
         crypto_encoding.cpp
