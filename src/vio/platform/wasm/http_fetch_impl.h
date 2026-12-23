@@ -95,7 +95,7 @@ struct fetch_awaitable_t
   fetch_awaitable_t(event_loop_t &event_loop, const request_t &request)
     : url(request.url)
     , method(request.method)
-    , body(request.body)
+    , body(request.body_view.empty() ? request.body : std::string())
     , loop(&event_loop)
   {
     header_strings.reserve(request.headers.size() * 2);
@@ -113,7 +113,12 @@ struct fetch_awaitable_t
     std::strncpy(attr.requestMethod, method.c_str(), sizeof(attr.requestMethod) - 1);
     attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY | EMSCRIPTEN_FETCH_REPLACE;
     attr.requestHeaders = header_ptrs.data();
-    if (!body.empty())
+    if (!request.body_view.empty())
+    {
+      attr.requestData = reinterpret_cast<const char *>(request.body_view.data());
+      attr.requestDataSize = request.body_view.size();
+    }
+    else if (!body.empty())
     {
       attr.requestData = body.data();
       attr.requestDataSize = body.size();

@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -126,56 +127,39 @@ public:
 
   task_t<std::expected<void, error_t>> write_object(std::string name, std::shared_ptr<uint8_t[]> data, uint64_t size) override
   {
-    if (!file_object_name_ok(name))
-      co_return std::unexpected(invalid_name(name));
-#ifdef _WIN32
-    int dir_mode = 0;
-#else
-    int dir_mode = S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH;
-#endif
-    (void)mkdir_path(_loop, _dir, dir_mode);
-    for (auto slash = name.find('/'); slash != std::string::npos; slash = name.find('/', slash + 1))
-      (void)mkdir_path(_loop, _dir + "/" + name.substr(0, slash), dir_mode);
+    auto temp = create_temp(name);
+    if (!temp.has_value())
+      co_return std::unexpected(temp.error());
+    if (auto written = co_await write_all(*temp, {data.get(), static_cast<std::size_t>(size)}, 0); !written)
+      co_return std::unexpected(discard(*temp, written.error()));
+    co_return co_await commit(*temp, name);
+  }
 
-    std::string tmpl = _dir + "/.tmp_XXXXXX";
-    auto tmp = mkstemp_file(_loop, tmpl);
-    if (!tmp.has_value())
-      co_return std::unexpected(tmp.error());
-
-    std::optional<auto_close_file_t> tmp_file(std::move(tmp.value().first));
-    std::string tmp_path = std::move(tmp.value().second);
-
-    uint64_t written = 0;
-    while (written < size)
+  task_t<std::expected<void, error_t>> write_object_stream(std::string name, uint64_t size, read_part_t read_part, write_options_t options = {}) override
+  {
+    const uint64_t part_size = std::min(size, std::max<uint64_t>(options.part_size, 64 * 1024));
+    auto part = detail::allocate_part(part_size);
+    if (!part)
+      co_return std::unexpected(make_error(errc::out_of_memory));
+    auto temp = create_temp(name);
+    if (!temp.has_value())
+      co_return std::unexpected(temp.error());
+    for (uint64_t offset = 0; offset < size;)
     {
-      const auto want = static_cast<std::size_t>(std::min<uint64_t>(size - written, SIZE_MAX));
-      auto wr = co_await write_file(_loop, **tmp_file, data.get() + written, want, int64_t(written));
-      if (!wr.has_value() || wr.value() == 0)
-      {
-        tmp_file.reset();
-        (void)unlink_file(_loop, tmp_path);
-        co_return std::unexpected(wr.has_value() ? make_error(errc::io_error) : wr.error());
-      }
-      written += wr.value();
+      if (options.cancel && options.cancel->is_cancelled())
+        co_return std::unexpected(discard(*temp, detail::write_cancelled()));
+      const std::span<uint8_t> piece(part.get(), static_cast<std::size_t>(std::min(part_size, size - offset)));
+      if (auto read = co_await detail::read_whole_part(read_part, offset, piece); !read)
+        co_return std::unexpected(discard(*temp, read.error()));
+      if (auto written = co_await write_all(*temp, piece, offset); !written)
+        co_return std::unexpected(discard(*temp, written.error()));
+      offset += piece.size();
+      if (options.progress)
+        options.progress(offset, size);
     }
-
-    auto synced = co_await fsync_file(_loop, **tmp_file);
-    if (!synced.has_value())
-    {
-      tmp_file.reset();
-      (void)unlink_file(_loop, tmp_path);
-      co_return std::unexpected(synced.error());
-    }
-
-    tmp_file.reset(); // close before rename (required on Windows)
-
-    auto rn = rename_file(_loop, tmp_path, _dir + "/" + name);
-    if (!rn.has_value())
-    {
-      (void)unlink_file(_loop, tmp_path);
-      co_return std::unexpected(rn.error());
-    }
-    co_return {};
+    if (options.cancel && options.cancel->is_cancelled())
+      co_return std::unexpected(discard(*temp, detail::write_cancelled()));
+    co_return co_await commit(*temp, name);
   }
 
   task_t<std::expected<object_info_t, error_t>> object_info(std::string name) override
@@ -198,6 +182,66 @@ public:
   }
 
 private:
+  struct temp_t
+  {
+    std::optional<auto_close_file_t> file;
+    std::string path;
+  };
+
+  std::expected<temp_t, error_t> create_temp(const std::string &name)
+  {
+    if (!file_object_name_ok(name))
+      return std::unexpected(invalid_name(name));
+#ifdef _WIN32
+    int dir_mode = 0;
+#else
+    int dir_mode = S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH;
+#endif
+    (void)mkdir_path(_loop, _dir, dir_mode);
+    for (auto slash = name.find('/'); slash != std::string::npos; slash = name.find('/', slash + 1))
+      (void)mkdir_path(_loop, _dir + "/" + name.substr(0, slash), dir_mode);
+
+    auto made = mkstemp_file(_loop, _dir + "/.tmp_XXXXXX");
+    if (!made.has_value())
+      return std::unexpected(made.error());
+    temp_t temp;
+    temp.file.emplace(std::move(made->first));
+    temp.path = std::move(made->second);
+    return temp;
+  }
+
+  task_t<std::expected<void, error_t>> write_all(temp_t &temp, std::span<const uint8_t> data, uint64_t offset)
+  {
+    while (!data.empty())
+    {
+      auto wr = co_await write_file(_loop, **temp.file, data.data(), data.size(), int64_t(offset));
+      if (!wr.has_value())
+        co_return std::unexpected(wr.error());
+      if (*wr == 0)
+        co_return std::unexpected(make_error(errc::io_error));
+      data = data.subspan(*wr);
+      offset += *wr;
+    }
+    co_return std::expected<void, error_t>{};
+  }
+
+  error_t discard(temp_t &temp, error_t error)
+  {
+    temp.file.reset();
+    (void)unlink_file(_loop, temp.path);
+    return error;
+  }
+
+  task_t<std::expected<void, error_t>> commit(temp_t &temp, const std::string &name)
+  {
+    if (auto synced = co_await fsync_file(_loop, **temp.file); !synced.has_value())
+      co_return std::unexpected(discard(temp, synced.error()));
+    temp.file.reset(); // close before rename (required on Windows)
+    if (auto renamed = rename_file(_loop, temp.path, _dir + "/" + name); !renamed.has_value())
+      co_return std::unexpected(discard(temp, renamed.error()));
+    co_return std::expected<void, error_t>{};
+  }
+
   static error_t invalid_name(const std::string &name)
   {
     return error_t{.code = errc::invalid_argument, .msg = "Invalid object name: " + name};

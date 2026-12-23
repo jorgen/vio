@@ -24,6 +24,8 @@ Copyright (c) 2025 Jørgen Lind
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
@@ -49,6 +51,7 @@ Copyright (c) 2025 Jørgen Lind
 
 #include <vio/operation/dns.h>
 #include <vio/operation/tcp.h>
+#include <vio/operation/timer.h>
 #include <vio/operation/tls_client.h>
 #endif
 
@@ -99,6 +102,14 @@ struct request_t
   // request with that error. Non-2xx responses (errors, redirect hops) are collected into body as usual.
   std::function<std::expected<void, error_t>(const response_t &head, long long content_length)> on_body_start;
   std::function<std::expected<void, error_t>(std::string_view data)> on_body;
+
+  // Borrowed alternative to `body`: when not empty it is sent in its place, straight from the caller's memory,
+  // which has to stay valid until fetch() returns.
+  std::span<const uint8_t> body_view;
+
+  // Give the request up with errc::timed_out once this long passes without it moving a byte (connecting, the
+  // next piece of the request, the next piece of the response). 0 = wait for ever. The browser ignores it.
+  std::chrono::milliseconds idle_timeout{0};
 };
 
 struct response_t
@@ -312,6 +323,93 @@ inline frame_info_t parse_frame_info(std::string_view header_block)
   return fi;
 }
 
+inline constexpr std::size_t inline_body_limit = 64 * 1024;
+inline constexpr std::size_t body_slice = 256 * 1024;
+
+// Turns a caller's token and an idle limit into the one token the operations of a request are given.
+class idle_watch_t
+{
+public:
+  idle_watch_t(event_loop_t &loop, std::chrono::milliseconds limit, cancellation_t *cancel)
+    : _limit(limit)
+    , _token(cancel)
+  {
+    if (limit.count() <= 0)
+      return;
+    auto timer = timer_create(loop);
+    if (!timer)
+      return;
+    _token = &_stop;
+    if (cancel && cancel->is_cancelled())
+      _stop.cancel();
+    else if (cancel)
+      _link = cancel->register_callback([this] { _stop.cancel(); });
+    _timer = std::move(*timer);
+    timer_on_fire(*_timer, [this] {
+      _expired = true;
+      _stop.cancel();
+    });
+    moved();
+  }
+
+  ~idle_watch_t()
+  {
+    if (_timer)
+      timer_disarm(*_timer);
+  }
+
+  idle_watch_t(const idle_watch_t &) = delete;
+  idle_watch_t &operator=(const idle_watch_t &) = delete;
+
+  [[nodiscard]] cancellation_t *token() const noexcept
+  {
+    return _token;
+  }
+
+  void moved()
+  {
+    if (_timer)
+      (void)timer_rearm(*_timer, _limit);
+  }
+
+  [[nodiscard]] error_t explain(error_t error) const
+  {
+    if (_expired && vio::is_cancelled(error))
+      return error_t{.code = errc::timed_out, .msg = "http: nothing moved for " + std::to_string(_limit.count()) + " ms"};
+    return error;
+  }
+
+private:
+  std::chrono::milliseconds _limit;
+  cancellation_t *_token = nullptr;
+  cancellation_t _stop;
+  registration_t _link;
+  std::optional<timer_t> _timer;
+  bool _expired = false;
+};
+
+template <typename Write>
+inline vio::task_t<std::expected<void, error_t>> send_request(Write write, std::span<const std::byte> head, std::span<const std::byte> body, idle_watch_t &watch)
+{
+  if (auto written = co_await write(head); !written)
+    co_return std::unexpected(written.error());
+  watch.moved();
+  while (!body.empty())
+  {
+    const auto slice = body.first(std::min(body.size(), body_slice));
+    if (auto written = co_await write(slice); !written)
+      co_return std::unexpected(written.error());
+    watch.moved();
+    body = body.subspan(slice.size());
+  }
+  co_return std::expected<void, error_t>{};
+}
+
+inline bool is_peer_reset(const error_t &e)
+{
+  return e.code == errc::connection_reset || e.code == errc::connection_aborted || e.code == errc::broken_pipe;
+}
+
 inline bool is_stream_end(const error_t &e)
 {
   return e.code == errc::eof || e.code == vio_tls_clean_shutdown || e.code == vio_tls_truncated;
@@ -330,8 +428,16 @@ struct framed_response_t
 // is decoded as it arrives, and goes to request.on_body for a 2xx response when that is set (see request_t).
 // `started` is set once response bytes have arrived, so the caller knows a retry would repeat them.
 template <typename Reader>
-inline vio::task_t<std::expected<framed_response_t, error_t>> read_framed(Reader &reader, const request_t &request, bool &started)
+inline vio::task_t<std::expected<framed_response_t, error_t>> read_framed(Reader &reader, const request_t &request, bool &started, idle_watch_t &watch)
 {
+  registration_t cancel_read;
+  if (auto *cancel = watch.token())
+  {
+    if (cancel->is_cancelled())
+      co_return std::unexpected(error_t{.code = vio_cancelled, .msg = "cancelled"});
+    cancel_read = cancel->register_callback([&reader] { reader.cancel(); });
+  }
+
   const bool is_head = request.method == "HEAD";
   framed_response_t out;
   std::string head;
@@ -394,6 +500,7 @@ inline vio::task_t<std::expected<framed_response_t, error_t>> read_framed(Reader
       co_return std::unexpected(chunk.error()); // truncated or a transport error
     }
     started = true;
+    watch.moved();
     std::string_view data(chunk.value().chars(), chunk.value().size());
 
     if (!have_headers)
@@ -532,8 +639,11 @@ inline vio::task_t<std::expected<response_t, error_t>> fetch_once(event_loop_t &
     target = "/";
   target.append(url.get_search());
 
+  const std::span<const uint8_t> body = request.body_view.empty() ? std::span(reinterpret_cast<const uint8_t *>(request.body.data()), request.body.size()) : request.body_view;
+  const bool inline_body = body.size() <= detail::inline_body_limit;
+
   std::string wire;
-  wire.reserve(256 + request.body.size());
+  wire.reserve(1024 + (inline_body ? body.size() : 0));
   wire.append(request.method).append(" ").append(target).append(" HTTP/1.1\r\n");
   wire.append("Host: ").append(host);
   if ((is_https && port != 443) || (is_http && port != 80))
@@ -544,10 +654,15 @@ inline vio::task_t<std::expected<response_t, error_t>> fetch_once(event_loop_t &
   wire.append(pool ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
   for (const auto &h : request.headers)
     wire.append(h.name).append(": ").append(h.value).append("\r\n");
-  if (!request.body.empty())
-    wire.append("Content-Length: ").append(std::to_string(request.body.size())).append("\r\n");
+  if (!body.empty() || request.method == "PUT" || request.method == "POST")
+    wire.append("Content-Length: ").append(std::to_string(body.size())).append("\r\n");
   wire.append("\r\n");
-  wire.append(request.body);
+  if (inline_body && !body.empty())
+    wire.append(reinterpret_cast<const char *>(body.data()), body.size());
+  const auto wire_bytes = std::as_bytes(std::span(wire));
+  const auto body_bytes = inline_body ? std::span<const std::byte>{} : std::as_bytes(body);
+
+  detail::idle_watch_t watch(loop, request.idle_timeout, cancel);
 
   const std::string key = connection_pool_t::make_key(is_https ? "https" : "http", host, port);
 
@@ -580,9 +695,9 @@ inline vio::task_t<std::expected<response_t, error_t>> fetch_once(event_loop_t &
         auto client = ssl_client_create(loop, tls_config);
         if (!client)
           co_return std::unexpected(client.error());
-        auto connected = co_await ssl_client_connect(client.value(), host, port, cancel);
+        auto connected = co_await ssl_client_connect(client.value(), host, port, watch.token());
         if (!connected)
-          co_return std::unexpected(connected.error());
+          co_return std::unexpected(watch.explain(connected.error()));
         fresh.tls = std::move(client.value());
       }
       else
@@ -591,9 +706,9 @@ inline vio::task_t<std::expected<response_t, error_t>> fetch_once(event_loop_t &
         // TCP connection with the same request wire. Unreachable unless request.allow_plaintext was set.
         address_info_t hints;
         hints.socktype = SOCK_STREAM;
-        auto resolved = co_await get_addrinfo(loop, host, hints, cancel);
+        auto resolved = co_await get_addrinfo(loop, host, hints, watch.token());
         if (!resolved)
-          co_return std::unexpected(resolved.error());
+          co_return std::unexpected(watch.explain(resolved.error()));
         if (resolved->empty())
           co_return std::unexpected(error_t{.code = -1, .msg = "http: host did not resolve"});
         sockaddr *sa = resolved->front().get_sockaddr();
@@ -606,11 +721,12 @@ inline vio::task_t<std::expected<response_t, error_t>> fetch_once(event_loop_t &
         auto tcp = tcp_create(loop);
         if (!tcp)
           co_return std::unexpected(tcp.error());
-        auto connected = co_await tcp_connect(tcp.value(), sa, cancel);
+        auto connected = co_await tcp_connect(tcp.value(), sa, watch.token());
         if (!connected)
-          co_return std::unexpected(connected.error());
+          co_return std::unexpected(watch.explain(connected.error()));
         fresh.tcp = std::move(tcp.value());
       }
+      watch.moved();
       pc = std::move(fresh);
       from_pool = false;
       if (pool)
@@ -623,40 +739,39 @@ inline vio::task_t<std::expected<response_t, error_t>> fetch_once(event_loop_t &
     detail::framed_response_t framed;
     bool started = false;
     {
+      auto exchange = [&](auto write, auto open_reader) -> vio::task_t<void>
+      {
+        if (auto written = co_await detail::send_request(write, wire_bytes, body_bytes, watch); !written)
+        {
+          // A server that refuses a large body may answer and close while it is still being sent.
+          req_err = written.error();
+          if (body_bytes.empty() || !detail::is_peer_reset(*req_err))
+            co_return;
+        }
+        auto opened = open_reader();
+        if (!opened)
+        {
+          if (!req_err)
+            req_err = opened.error();
+          co_return;
+        }
+        auto reader = std::move(opened.value());
+        auto response = co_await detail::read_framed(reader, request, started, watch);
+        if (!response)
+        {
+          if (!req_err)
+            req_err = response.error();
+          co_return;
+        }
+        framed = std::move(response.value());
+        if (req_err)
+          framed.reusable = false;
+        req_err.reset();
+      };
       if (pc->tls)
-      {
-        auto written = co_await ssl_client_write(pc->tls.value(), std::as_bytes(std::span(wire)), cancel);
-        if (!written)
-          req_err = written.error();
-        else if (auto rr = ssl_client_create_reader(pc->tls.value()); !rr)
-          req_err = rr.error();
-        else
-        {
-          auto reader = std::move(rr.value());
-          auto fr = co_await detail::read_framed(reader, request, started);
-          if (!fr)
-            req_err = fr.error();
-          else
-            framed = std::move(fr.value());
-        }
-      }
+        co_await exchange([&](std::span<const std::byte> data) { return ssl_client_write(pc->tls.value(), data, watch.token()); }, [&] { return ssl_client_create_reader(pc->tls.value()); });
       else
-      {
-        auto written = co_await write_tcp(pc->tcp.value(), reinterpret_cast<const uint8_t *>(wire.data()), wire.size(), cancel);
-        if (!written)
-          req_err = written.error();
-        else if (auto rr = tcp_create_reader(pc->tcp.value()); !rr)
-          req_err = rr.error();
-        else
-        {
-          auto reader = std::move(rr.value());
-          auto fr = co_await detail::read_framed(reader, request, started);
-          if (!fr)
-            req_err = fr.error();
-          else
-            framed = std::move(fr.value());
-        }
-      }
+        co_await exchange([&](std::span<const std::byte> data) { return write_tcp(pc->tcp.value(), data, watch.token()); }, [&] { return tcp_create_reader(pc->tcp.value()); });
     }
 
     if (req_err)
@@ -671,7 +786,7 @@ inline vio::task_t<std::expected<response_t, error_t>> fetch_once(event_loop_t &
         from_pool = false;
         continue;
       }
-      co_return std::unexpected(*req_err);
+      co_return std::unexpected(watch.explain(*req_err));
     }
 
     if (pool && from_pool)
@@ -721,6 +836,7 @@ inline vio::task_t<std::expected<response_t, error_t>> fetch(event_loop_t &loop,
     {
       current.method = "GET";
       current.body.clear();
+      current.body_view = {};
     }
   }
 }

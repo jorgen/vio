@@ -278,6 +278,27 @@ for (;;)
 Windows opens the port overlapped and completes reads and writes on the IOCP port;
 POSIX sets the terminal raw and watches it like a socket (`DECISIONS.md` D70).
 
+### An object store
+
+```cpp
+#include <vio/objstore/objstore.h>
+
+auto store = vio::objstore::create_io_manager("s3://bucket/prefix", loop).value(); // also dir://, mem://, Azure
+
+vio::objstore::write_options_t options;
+options.content_type = "application/octet-stream";
+options.cache_control = "public, max-age=31536000";
+options.progress = [](uint64_t done, uint64_t total) { /* ... */ };
+options.cancel = &cancel;                        // a cancellation_t; a cancelled upload is aborted
+auto sent = co_await vio::objstore::upload_file(loop, *store, "big.bin", "local/big.bin", options);
+```
+
+A file larger than one part (16 MiB by default) goes to S3 as a multipart upload, four parts at a
+time, each signed and retried on its own. `write_object_stream` does the same from any source that
+can be read in pieces, and `write_object` takes a whole object in memory. A process that dies in
+the middle of an upload leaves its parts in the bucket, so give the bucket a lifecycle rule that
+aborts incomplete multipart uploads (`DECISIONS.md` D71).
+
 ### TLS
 
 Client: [`examples/https_get.cpp`](examples/https_get.cpp) and

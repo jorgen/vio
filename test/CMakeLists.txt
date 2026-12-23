@@ -3,6 +3,7 @@ add_executable(vio_tests
     test_basic.cpp
     test_crypto.cpp
     test_objstore.cpp
+    test_objstore_upload.cpp
     test_credentials.cpp
     test_ssl_upgrade.cpp
     test_task_and_sleep.cpp

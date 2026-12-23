@@ -21,14 +21,24 @@
 */
 #pragma once
 
+#include <vio/cancellation.h>
+#include <vio/errc.h>
 #include <vio/error.h>
 #include <vio/event_loop.h>
 #include <vio/task.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <new>
+#include <span>
 #include <string>
+#include <utility>
 
 // A coroutine object-store abstraction (modeled on OpenVDS's IOManager): whole-object writes and
 // range-capable reads over a pluggable backend. Backends: in-memory, a local directory of files, and
@@ -50,6 +60,55 @@ struct object_info_t
   bool exists = false;
   uint64_t size = 0;
 };
+
+// Fills `dst` with the object's bytes from `offset` on and returns how many it wrote. Anything but
+// dst.size() means the source ended early, and fails the write. Called for one piece at a time, in order,
+// and never twice for the same piece, so the source may be a stream.
+using read_part_t = std::function<task_t<std::expected<uint64_t, error_t>>(uint64_t offset, std::span<uint8_t> dst)>;
+
+// How write_object_stream writes. The fields from part_size on are for the stores that send parts (S3).
+struct write_options_t
+{
+  std::string content_type;  // Content-Type the object is served with (empty => the store's default)
+  std::string cache_control; // Cache-Control the object is served with (empty => none)
+
+  // Called on the loop when a piece is stored, with the bytes stored so far and the object's size.
+  std::function<void(uint64_t done, uint64_t total)> progress;
+
+  // Fails the write with vio_cancelled. Has to outlive the write.
+  cancellation_t *cancel = nullptr;
+
+  uint64_t part_size = 16 * 1024 * 1024;       // raised when the object would need too many parts
+  uint32_t parts_in_flight = 4;                // the write holds at most this many parts in memory
+  uint32_t max_attempts = 6;                   // tries per request, the first included
+  std::chrono::milliseconds retry_delay{500};  // before the first retry; doubles up to 20 s
+  std::chrono::milliseconds idle_timeout{60'000}; // a try on which nothing moves for this long has failed (0 => never)
+};
+
+namespace detail
+{
+inline error_t write_cancelled()
+{
+  return error_t{.code = vio_cancelled, .msg = "cancelled"};
+}
+
+inline std::unique_ptr<uint8_t[]> allocate_part(uint64_t size)
+{
+  if (size > uint64_t((std::numeric_limits<std::ptrdiff_t>::max)()))
+    return nullptr;
+  return std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[static_cast<std::size_t>(size)]);
+}
+
+inline task_t<std::expected<void, error_t>> read_whole_part(const read_part_t &read_part, uint64_t offset, std::span<uint8_t> dst)
+{
+  auto got = co_await read_part(offset, dst);
+  if (!got.has_value())
+    co_return std::unexpected(got.error());
+  if (*got != dst.size())
+    co_return std::unexpected(error_t{.code = errc::io_error, .msg = "The source ended early: " + std::to_string(*got) + " of " + std::to_string(dst.size()) + " bytes at offset " + std::to_string(offset)});
+  co_return std::expected<void, error_t>{};
+}
+} // namespace detail
 
 class io_manager_t
 {
@@ -77,6 +136,34 @@ public:
 
   // Write a whole object (create or atomically replace) from `size` bytes of `data`.
   virtual task_t<std::expected<void, error_t>> write_object(std::string name, std::shared_ptr<uint8_t[]> data, uint64_t size) = 0;
+
+  // Write a whole object of exactly `size` bytes, read in pieces from `read_part`. All or nothing: a failed or
+  // cancelled write leaves the object that was there. S3 sends the pieces as parts and the file store writes
+  // them as they come; this default, for the other stores, collects the object in memory for write_object and
+  // does not keep content_type and cache_control.
+  virtual task_t<std::expected<void, error_t>> write_object_stream(std::string name, uint64_t size, read_part_t read_part, write_options_t options = {})
+  {
+    std::shared_ptr<uint8_t[]> data = detail::allocate_part(size);
+    if (!data)
+      co_return std::unexpected(make_error(errc::out_of_memory));
+    const uint64_t step = std::max<uint64_t>(options.part_size, 64 * 1024);
+    for (uint64_t offset = 0; offset < size;)
+    {
+      if (options.cancel && options.cancel->is_cancelled())
+        co_return std::unexpected(detail::write_cancelled());
+      const auto length = static_cast<std::size_t>(std::min(step, size - offset));
+      if (auto read = co_await detail::read_whole_part(read_part, offset, {data.get() + offset, length}); !read)
+        co_return std::unexpected(read.error());
+      offset += length;
+    }
+    if (options.cancel && options.cancel->is_cancelled())
+      co_return std::unexpected(detail::write_cancelled());
+    if (auto written = co_await write_object(std::move(name), std::move(data), size); !written)
+      co_return std::unexpected(written.error());
+    if (options.progress)
+      options.progress(size, size);
+    co_return std::expected<void, error_t>{};
+  }
 
   // Existence + size. A missing object is object_info_t{exists=false}, not an error.
   virtual task_t<std::expected<object_info_t, error_t>> object_info(std::string name) = 0;

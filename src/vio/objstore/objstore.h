@@ -30,3 +30,6 @@
 #include <vio/objstore/object_store.h>
 #include <vio/objstore/s3_object_store.h>
 #include <vio/objstore/signing.h>
+#ifndef __EMSCRIPTEN__
+#include <vio/objstore/upload_file.h>
+#endif

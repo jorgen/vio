@@ -536,6 +536,26 @@ POSIX path is tested through a pseudo terminal's slave, which termios treats as 
 The Windows I/O path is **untested** in the suite, because Windows has no virtual COM port without
 a third-party driver; only option checks and a missing port run there.
 
+**D71. An object of any size is written to a store from a source read in pieces.** `write_object`
+takes the whole object in memory and S3 takes at most 5 GB in one PUT, so a file of several GB
+could not be sent. `io_manager_t::write_object_stream(name, size, read_part, options)` asks for one
+piece at a time, in order and once each, so a source may be a stream; a piece is kept until it is
+stored, so a retry never reads again. The base class collects the object for `write_object`, the
+file store writes the pieces to its temporary file, and S3 sends an object that fits in one part as
+a PUT and a larger one as a multipart upload. `upload_file` in `vio/objstore/upload_file.h` reads a
+local file and fails if its size or modification time changes. Azure still sends one PUT from
+memory, and refuses `content_type` and `cache_control` rather than drop them. The part size grows
+until there are at most 10,000 parts; memory is `parts_in_flight` times the part size. A try is
+repeated on a network error, 408, 429, 500, 502, 503, 504, and the S3 codes `RequestTimeout`,
+`SlowDown`, `InternalError` and `ServiceUnavailable`, which may come inside a 200; anything else
+fails at once. A failed or cancelled upload is aborted, twice if a part was cut off, because S3 may
+store a part that was under way after the first abort. `CompleteMultipartUpload` never goes out on
+a pooled connection, which could send it twice unseen; if a second try finds the upload gone and
+the object there with the right size, the first one completed it. `http::request_t` got two fields
+for this: `body_view`, a body sent from the caller's memory, and `idle_timeout`, since a connection
+whose other end has vanished otherwise waits for ever. The payload hash is computed on the loop, a
+part at a time.
+
 ## Process
 
 **D27. CI runs on every branch push**, on ubuntu-24.04 (debug, ASan, TSan, UBSan, and a shared

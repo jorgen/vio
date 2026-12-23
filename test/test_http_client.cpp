@@ -535,13 +535,14 @@ vio_test::cert_set_t make_ip_cert_set()
 // completes (destroying its client, which close_notifies → the client's read loop
 // sees EOF). Tolerates a client that aborts the handshake (the untrusted-CA case),
 // so both scenarios drive the same server.
-vio::task_t<void> https_ca_scenario(vio::event_loop_t &event_loop, vio_test::cert_set_t certs, bool trust_ca, std::expected<vio::http::response_t, vio::error_t> &result_out)
+vio::task_t<void> https_ca_scenario(vio::event_loop_t &event_loop, vio_test::cert_set_t certs, bool trust_ca, std::expected<vio::http::response_t, vio::error_t> &result_out, vio::http::request_t request = {},
+                                    std::string *body_out = nullptr, bool answer = true)
 {
   auto ep = vio_test::get_ephemeral_port(event_loop);
   REQUIRE_EXPECTED(ep);
   const int port = ep->second;
 
-  auto server_task = [](vio::event_loop_t &el, vio::tcp_server_t s, std::vector<uint8_t> cert, std::vector<uint8_t> key) -> vio::task_t<void>
+  auto server_task = [](vio::event_loop_t &el, vio::tcp_server_t s, std::vector<uint8_t> cert, std::vector<uint8_t> key, std::size_t body_size, std::string *body, bool reply) -> vio::task_t<void>
   {
     vio::ssl_config_t sc;
     sc.cert_mem = std::move(cert);
@@ -570,19 +571,35 @@ vio::task_t<void> https_ca_scenario(vio::event_loop_t &event_loop, vio_test::cer
     }
     if (!have_request)
       co_return; // client aborted the handshake (untrusted CA) — nothing to reply to
+    const std::size_t head_size = request.find("\r\n\r\n") + 4;
+    while (request.size() < head_size + body_size)
+    {
+      auto chunk = co_await reader;
+      if (!chunk)
+        co_return;
+      request.append(chunk.value().chars(), chunk.value().size());
+    }
+    if (body)
+      *body = request.substr(head_size);
+    if (!reply)
+    {
+      while ((co_await reader).has_value())
+      {
+      }
+      co_return;
+    }
     std::string response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
     auto write_result = co_await vio::ssl_server_client_write(client, std::as_bytes(std::span(response)));
     REQUIRE_EXPECTED(write_result);
-  }(event_loop, std::move(ep->first), certs.cert, certs.key);
+  }(event_loop, std::move(ep->first), certs.cert, certs.key, request.body_view.size(), body_out, answer);
 
-  co_await [](vio::event_loop_t &el, int p, std::vector<uint8_t> ca, bool trust, std::expected<vio::http::response_t, vio::error_t> &out) -> vio::task_t<void>
+  co_await [](vio::event_loop_t &el, int p, std::vector<uint8_t> ca, bool trust, std::expected<vio::http::response_t, vio::error_t> &out, vio::http::request_t req) -> vio::task_t<void>
   {
-    vio::http::request_t req;
     req.url = "https://127.0.0.1:" + std::to_string(p) + "/health";
     if (trust)
       req.ca_mem = std::move(ca);
     out = co_await vio::http::fetch_once(el, req);
-  }(event_loop, port, certs.ca_cert, trust_ca, result_out);
+  }(event_loop, port, certs.ca_cert, trust_ca, result_out, std::move(request));
 
   co_await std::move(server_task);
 }
@@ -612,6 +629,36 @@ TEST_SUITE("http_client https ca_mem")
     REQUIRE(result.has_value());
     CHECK(result->status == 200);
     CHECK(result->body == "hello");
+  }
+
+  TEST_CASE("a borrowed body goes out over TLS, and a server that never answers it is given up on")
+  {
+    const std::string body = big_body(9 * 1024 * 1024 + 1);
+    for (bool answer : {true, false})
+    {
+      vio::event_loop_t event_loop;
+      auto certs = make_ip_cert_set();
+      std::expected<vio::http::response_t, vio::error_t> result = std::unexpected(vio::error_t{});
+      std::string received;
+      event_loop.run_in_loop(
+        [&]
+        {
+          return [](vio::event_loop_t &el, vio_test::cert_set_t c, std::expected<vio::http::response_t, vio::error_t> &out, const std::string &sent, std::string &got, bool reply) -> vio::task_t<void>
+          {
+            vio::http::request_t request;
+            request.method = "PUT";
+            request.body_view = {reinterpret_cast<const uint8_t *>(sent.data()), sent.size()};
+            request.idle_timeout = std::chrono::milliseconds(reply ? 10'000 : 1'000);
+            co_await https_ca_scenario(el, std::move(c), true, out, std::move(request), &got, reply);
+            el.stop();
+          }(event_loop, certs, result, body, received, answer);
+        });
+      event_loop.run();
+      CHECK((received == body));
+      CHECK(result.has_value() == answer);
+      if (!result.has_value())
+        CHECK(result.error().code == vio::errc::timed_out);
+    }
   }
 
   // Without ca_mem the private CA is untrusted, so verification fails (proving the

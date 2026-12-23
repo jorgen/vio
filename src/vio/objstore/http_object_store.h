@@ -117,7 +117,7 @@ public:
       co_return std::unexpected(creds.error());
     std::span<const uint8_t> payload(data.get(), size);
     auto req = build_request("PUT", name, payload, nullptr);
-    req.body.assign(reinterpret_cast<const char *>(data.get()), size);
+    req.body_view = payload;
     auto resp = co_await do_fetch(req);
     if (!resp.has_value())
       co_return std::unexpected(resp.error());
@@ -166,7 +166,9 @@ public:
 protected:
   // Single choke point for all four ops. On native it reuses a per-store keep-alive connection pool; on
   // wasm the browser owns connection reuse, so it forwards to the emscripten_fetch path unchanged.
-  task_t<std::expected<http::response_t, error_t>> do_fetch(const http::request_t &req)
+  // A request on a reused connection may be sent twice (the pool resends it when the connection turns out to be
+  // closed); reuse_connection = false is for one that must not be.
+  task_t<std::expected<http::response_t, error_t>> do_fetch(const http::request_t &req, cancellation_t *cancel = nullptr, bool reuse_connection = true)
   {
 #ifndef __EMSCRIPTEN__
     // GET responses go through the on-disk HTTP cache (browser semantics): a fresh entry is served without
@@ -192,7 +194,7 @@ protected:
           r.headers.push_back(http::header_t{"If-Modified-Since", hit.last_modified});
       }
 
-      auto resp = co_await http::fetch(_loop, r, nullptr, &_pool);
+      auto resp = co_await http::fetch(_loop, r, cancel, reuse_connection ? &_pool : nullptr);
       if (resp.has_value())
       {
         if (resp->status == 304)
@@ -207,9 +209,10 @@ protected:
       }
       co_return resp;
     }
-    co_return co_await http::fetch(_loop, req, nullptr, &_pool);
+    co_return co_await http::fetch(_loop, req, cancel, reuse_connection ? &_pool : nullptr);
 #else
-    co_return co_await http::fetch(_loop, req, nullptr);
+    (void)reuse_connection;
+    co_return co_await http::fetch(_loop, req, cancel);
 #endif
   }
 
@@ -259,6 +262,15 @@ protected:
     rfc1123_date = buf;
   }
 
+  static error_t http_error(int status, const std::string &op, const std::string &body)
+  {
+    error_t e;
+    e.code = -1;
+    std::string snippet = body.substr(0, 400);
+    e.msg = op + " failed: HTTP " + std::to_string(status) + (snippet.empty() ? "" : (" " + snippet));
+    return e;
+  }
+
   event_loop_t &_loop;
   bool _allow_plaintext = false;              // permit http:// (e.g. a local minio/azurite over plain HTTP)
   std::optional<std::vector<uint8_t>> _ca_mem; // optional custom CA bundle for a private endpoint
@@ -268,16 +280,6 @@ protected:
   http::connection_pool_t _pool;
   http_cache_t *_cache = nullptr; // shared, app-owned HTTP cache (nullptr => no caching)
 #endif
-
-private:
-  static error_t http_error(int status, const std::string &op, const std::string &body)
-  {
-    error_t e;
-    e.code = -1;
-    std::string snippet = body.substr(0, 400);
-    e.msg = op + " failed: HTTP " + std::to_string(status) + (snippet.empty() ? "" : (" " + snippet));
-    return e;
-  }
 };
 
 } // namespace vio::objstore

@@ -58,6 +58,13 @@ public:
     _allow_plaintext = !_cfg.https;
   }
 
+  task_t<std::expected<void, error_t>> write_object_stream(std::string name, uint64_t size, read_part_t read_part, write_options_t options = {}) override
+  {
+    if (!options.content_type.empty() || !options.cache_control.empty())
+      co_return std::unexpected(error_t{.code = errc::not_supported, .msg = "The Azure store can not set Content-Type or Cache-Control"});
+    co_return co_await io_manager_t::write_object_stream(std::move(name), size, std::move(read_part), std::move(options));
+  }
+
 protected:
   http::request_t build_request(const std::string &method, const std::string &name, std::span<const uint8_t> payload, const io_range_t *range) const override
   {

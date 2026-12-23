@@ -70,6 +70,13 @@ inline std::string trim(std::string_view s)
     b--;
   return std::string(s.substr(a, b - a));
 }
+// SigV4 canonicalizes a header value by trimming it and squeezing each run of spaces to one.
+inline std::string canonical_header_value(std::string_view s)
+{
+  std::string r = trim(s);
+  r.erase(std::unique(r.begin(), r.end(), [](char x, char y) { return x == ' ' && y == ' '; }), r.end());
+  return r;
+}
 } // namespace detail
 
 // RFC 3986 percent-encoding. When keep_slash is true, '/' is left unescaped (for a canonical URI
@@ -95,9 +102,29 @@ inline std::string uri_encode(std::string_view s, bool keep_slash)
   return out;
 }
 
+// The query string SigV4 signs: names and values percent-encoded, then sorted. A name without a value keeps
+// its '=' ("uploads="), and the same string is valid on the wire.
+inline std::string canonical_query(const std::vector<std::pair<std::string, std::string>> &parameters)
+{
+  std::vector<std::pair<std::string, std::string>> encoded;
+  encoded.reserve(parameters.size());
+  for (const auto &[name, value] : parameters)
+    encoded.emplace_back(uri_encode(name, false), uri_encode(value, false));
+  std::sort(encoded.begin(), encoded.end());
+  std::string out;
+  for (const auto &[name, value] : encoded)
+  {
+    if (!out.empty())
+      out += "&";
+    out += name + "=" + value;
+  }
+  return out;
+}
+
 // AWS Signature Version 4. Returns the value for the Authorization header. `headers` must contain
 // exactly the headers to be signed (e.g. host, x-amz-date, x-amz-content-sha256) and must also be sent
-// on the wire. canonical_uri is the already-encoded path; canonical_query is "" for a plain object op.
+// on the wire. canonical_uri is the already-encoded path; canonical_query is "" for a plain object op, and
+// otherwise comes from canonical_query() and is sent as the URL's query.
 inline std::string aws_sigv4_authorization(const std::string &method, const std::string &canonical_uri, const std::string &canonical_query, const std::vector<signed_header_t> &headers,
                                            const std::string &payload_sha256_hex, const std::string &access_key, const std::string &secret_key, const std::string &region, const std::string &service,
                                            const std::string &amz_date, const std::string &date_stamp)
@@ -106,7 +133,7 @@ inline std::string aws_sigv4_authorization(const std::string &method, const std:
   std::vector<std::pair<std::string, std::string>> hs;
   hs.reserve(headers.size());
   for (const auto &h : headers)
-    hs.emplace_back(to_lower(h.name), trim(h.value));
+    hs.emplace_back(to_lower(h.name), canonical_header_value(h.value));
   std::sort(hs.begin(), hs.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
 
   std::string canonical_headers;
