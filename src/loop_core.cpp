@@ -528,7 +528,7 @@ int loop_core_t::run()
     run_before_block();
     if (_host_wait)
     {
-      const std::int64_t timeout = wait_timeout();
+      const std::int64_t timeout = _backend->prepare_host_wait() ? 0 : wait_timeout();
       _host_wait->wait(timeout < 0 ? std::nullopt : std::optional<std::chrono::nanoseconds>(timeout));
       refuse_if_inherited();
       poll_backend(0);

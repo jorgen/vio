@@ -565,6 +565,12 @@ public:
       finish_removal(*state);
   }
 
+  [[nodiscard]] bool prepare_host_wait() override
+  {
+    flush_updates();
+    return _entries_next < _entries_count || !_failed.empty();
+  }
+
   void poll(std::int64_t timeout_ns) override
   {
     release_retired();

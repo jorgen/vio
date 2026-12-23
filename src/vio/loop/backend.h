@@ -153,6 +153,12 @@ public:
   virtual void remove_watch(io_watch_t &watch, posted_t &done) = 0;
   virtual void wake() noexcept = 0;
   virtual void poll(std::int64_t timeout_ns) = 0;
+  // Called before a host waits in place of poll(): hands the kernel whatever poll() would have
+  // handed it first. True when there is something to deliver already, so the host must not block.
+  [[nodiscard]] virtual bool prepare_host_wait()
+  {
+    return false;
+  }
   virtual void abandon_after_fork() noexcept;
 
   [[nodiscard]] virtual bool supports_async_files() const noexcept
